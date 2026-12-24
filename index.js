@@ -5,6 +5,7 @@ import {
     connectToMongoDB,
     closeMongoDB,
     isDatabaseConnected,
+    getDb,
 } from "./db/connection.js";
 import eventsRouter from "./routes/events.js";
 
@@ -35,13 +36,64 @@ app.get("/", (req, res) => {
 });
 
 // Health-check endpoint.
-app.get("/health", (req, res) => {
+app.get("/health", async (req, res) => {
+    // In serverless mode the lazy DB middleware below has not run for this
+    // request yet, so establish the connection here too; if it fails, still
+    // report the disconnected state instead of failing the health check.
+    try {
+        await ensureDbReady();
+    } catch {
+        // isDatabaseConnected() below reports the actual state.
+    }
+
     res.status(200).json({
         status: "OK",
         message: "GreenHands server is running",
         database: isDatabaseConnected() ? "connected" : "disconnected",
         timestamp: new Date().toISOString(),
     });
+});
+
+// Ensure the shared MongoDB connection (and the unique joiners index) is
+// ready before any event route runs. On Vercel, this module is loaded as a
+// serverless function without calling startServer(), so the connection is
+// established lazily on the first request and cached per instance.
+let dbReadyPromise = null;
+
+function ensureDbReady() {
+    if (!dbReadyPromise) {
+        dbReadyPromise = (async () => {
+            await connectToMongoDB();
+
+            // Persistent event-join relationships (event_joiners): one join per
+            // user per event. Created on first boot so the upsert in the join
+            // endpoint can never produce a duplicate under concurrent requests.
+            try {
+                await getDb()
+                    .collection("event_joiners")
+                    .createIndex(
+                        { eventId: 1, userEmail: 1 },
+                        { unique: true }
+                    );
+            } catch (err) {
+                console.error("Could not create event_joiners index:", err.message);
+            }
+        })().catch((err) => {
+            // Allow the next request to retry if the initial connection failed.
+            dbReadyPromise = null;
+            throw err;
+        });
+    }
+    return dbReadyPromise;
+}
+
+app.use(async (req, res, next) => {
+    try {
+        await ensureDbReady();
+        next();
+    } catch (err) {
+        next(err);
+    }
 });
 
 // Routes. Registered before the 404 handler below so they can match.
@@ -82,10 +134,10 @@ app.use((err, req, res, next) => {
     });
 });
 
-// The server only starts after MongoDB connects successfully.
+// The standalone server only starts after MongoDB connects successfully.
 async function startServer() {
     try {
-        await connectToMongoDB();
+        await ensureDbReady();
 
         const server = app.listen(PORT, () => {
             console.log(`Server is running on port ${PORT}`);
@@ -110,4 +162,11 @@ async function startServer() {
     }
 }
 
-startServer();
+// On Vercel this module is imported as a serverless function (export default
+// app); calling app.listen() there is unnecessary and fails in the serverless
+// runtime. Only start a standalone HTTP server for local / non-Vercel runs.
+if (process.env.VERCEL !== "1") {
+    startServer();
+}
+
+export default app;
